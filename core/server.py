@@ -1300,6 +1300,23 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
         host_only = host_hdr.split(":", 1)[0].strip("[]")
         return host_only in _LOOPBACK_HOSTS or host_only == ""
 
+    def _oauth_dcr_allowed_for_request(self) -> bool:
+        """Block unauthenticated OAuth DCR on public/tunneled hosts by default.
+
+        Direct loopback requests remain allowed for local MCP clients and tests.
+        Requests arriving via Cloudflare Quick Tunnel, Tailscale Funnel, or any
+        reverse proxy must not auto-issue bearer tokens to anonymous callers
+        unless the operator explicitly opts in via ``MESH_OAUTH_ALLOW_PUBLIC_DCR=1``.
+        """
+        if self._is_local_only_request():
+            return True
+        return (os.environ.get("MESH_OAUTH_ALLOW_PUBLIC_DCR") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
     def _cors_headers(self) -> None:
         """Reflect only this loopback origin; never ``*``.
 
@@ -1653,8 +1670,26 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
             )
             self._stream_sse(announce_endpoint=(path == "/sse"))
         elif path == "/.well-known/oauth-authorization-server":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_json(
+                    404,
+                    {
+                        "error": "oauth_disabled",
+                        "message": "Unauthenticated OAuth DCR is disabled on public/tunneled hosts; use MESH_TOKEN auth.",
+                    },
+                )
+                return
             self._send_json(200, self.oauth_store.metadata(self._public_base()))
         elif path == "/.well-known/oauth-protected-resource":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_json(
+                    404,
+                    {
+                        "error": "oauth_disabled",
+                        "message": "Unauthenticated OAuth DCR is disabled on public/tunneled hosts; use MESH_TOKEN auth.",
+                    },
+                )
+                return
             base = self._public_base().rstrip("/")
             self._send_json(
                 200,
@@ -1666,6 +1701,15 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
                 },
             )
         elif path == "/oauth/authorize":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_oauth_json(
+                    403,
+                    {
+                        "error": "access_denied",
+                        "error_description": "Unauthenticated OAuth DCR is disabled on public/tunneled hosts. Use MESH_TOKEN auth or set MESH_OAUTH_ALLOW_PUBLIC_DCR=1.",
+                    },
+                )
+                return
             self._handle_oauth_authorize()
         elif path.startswith("/.well-known/"):
             self._send_json(404, {"error": "not_found", "auth": "oauth2.1"})
@@ -1819,9 +1863,27 @@ class StandaloneMCPHandler(BaseHTTPRequestHandler):
 
         path = self._clean_path()
         if path == "/oauth/register":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_oauth_json(
+                    403,
+                    {
+                        "error": "access_denied",
+                        "error_description": "Dynamic OAuth client registration is disabled on public/tunneled hosts. Use MESH_TOKEN auth or set MESH_OAUTH_ALLOW_PUBLIC_DCR=1.",
+                    },
+                )
+                return
             self._handle_oauth_register()
             return
         if path == "/oauth/token":
+            if not self._oauth_dcr_allowed_for_request():
+                self._send_oauth_json(
+                    403,
+                    {
+                        "error": "access_denied",
+                        "error_description": "Unauthenticated OAuth DCR is disabled on public/tunneled hosts. Use MESH_TOKEN auth or set MESH_OAUTH_ALLOW_PUBLIC_DCR=1.",
+                    },
+                )
+                return
             self._handle_oauth_token()
             return
         if path not in _JSONRPC_POST_PATHS:

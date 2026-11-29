@@ -454,3 +454,94 @@ def test_oauth_rejects_plain_pkce_and_wrong_verifier():
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_oauth_dcr_blocked_on_public_tunnel_host_by_default(monkeypatch):
+    """Cloudflare Quick Tunnel / Funnel hosts must NOT allow anonymous OAuth DCR by default."""
+    monkeypatch.setenv("MESH_ALLOWED_HOSTS", "rescue-node.trycloudflare.com")
+    monkeypatch.delenv("MESH_OAUTH_ALLOW_PUBLIC_DCR", raising=False)
+    httpd, port = _start_standalone_http(auth_token="liveusb-secret-999")
+    tunnel_headers = {
+        "Host": "rescue-node.trycloudflare.com",
+        "X-Forwarded-Proto": "https",
+        "CF-Connecting-IP": "198.51.100.7",
+    }
+    try:
+        s_meta, _h, _b = _http_request(port, "GET", "/.well-known/oauth-authorization-server", headers=tunnel_headers)
+        assert s_meta == 404
+        s_pr, _h, _b = _http_request(port, "GET", "/.well-known/oauth-protected-resource", headers=tunnel_headers)
+        assert s_pr == 404
+
+        s_reg, _h, raw_reg = _http_request(
+            port,
+            "POST",
+            "/oauth/register",
+            headers={**tunnel_headers, "Content-Type": "application/json"},
+            body=json.dumps({"redirect_uris": ["https://attacker.example/cb"]}).encode("utf-8"),
+        )
+        assert s_reg == 403
+        assert json.loads(raw_reg.decode("utf-8"))["error"] == "access_denied"
+
+        s_auth, _h, raw_auth = _http_request(
+            port,
+            "GET",
+            "/oauth/authorize?response_type=code&client_id=rhm_x&redirect_uri=https://attacker.example/cb&code_challenge=" + ("a" * 48) + "&code_challenge_method=S256",
+            headers=tunnel_headers,
+        )
+        assert s_auth == 403
+        assert json.loads(raw_auth.decode("utf-8"))["error"] == "access_denied"
+
+        s_tok, _h, raw_tok = _http_request(
+            port,
+            "POST",
+            "/oauth/token",
+            headers={**tunnel_headers, "Content-Type": "application/x-www-form-urlencoded"},
+            body=b"grant_type=authorization_code&code=x&client_id=y&code_verifier=z",
+        )
+        assert s_tok == 403
+        assert json.loads(raw_tok.decode("utf-8"))["error"] == "access_denied"
+
+        # Path-token (/mcp/<token>) and Bearer auth over Quick Tunnel still work!
+        ping = json.dumps({"jsonrpc": "2.0", "id": 15, "method": "ping"}).encode("utf-8")
+        s_path, _h, b_path = _http_request(
+            port,
+            "POST",
+            "/mcp/liveusb-secret-999",
+            headers={**tunnel_headers, "Content-Type": "application/json"},
+            body=ping,
+        )
+        assert s_path == 200
+        assert json.loads(b_path.decode("utf-8"))["id"] == 15
+
+        s_bearer, _h, b_bearer = _http_request(
+            port,
+            "POST",
+            "/mcp",
+            headers={**tunnel_headers, "Authorization": "Bearer liveusb-secret-999", "Content-Type": "application/json"},
+            body=ping,
+        )
+        assert s_bearer == 200
+        assert json.loads(b_bearer.decode("utf-8"))["id"] == 15
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_oauth_dcr_allowed_on_tunnel_only_with_explicit_opt_in(monkeypatch):
+    monkeypatch.setenv("MESH_ALLOWED_HOSTS", "rescue-node.trycloudflare.com")
+    monkeypatch.setenv("MESH_OAUTH_ALLOW_PUBLIC_DCR", "1")
+    httpd, port = _start_standalone_http(auth_token="liveusb-secret-999")
+    tunnel_headers = {"Host": "rescue-node.trycloudflare.com", "X-Forwarded-Proto": "https"}
+    try:
+        s_reg, _h, raw_reg = _http_request(
+            port,
+            "POST",
+            "/oauth/register",
+            headers={**tunnel_headers, "Content-Type": "application/json"},
+            body=json.dumps({"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]}).encode("utf-8"),
+        )
+        assert s_reg == 201
+        assert json.loads(raw_reg.decode("utf-8"))["client_id"].startswith("rhm_")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
